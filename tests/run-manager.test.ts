@@ -85,7 +85,7 @@ describe("RunManager Web orchestration", () => {
     await writeFile(join(temporaryRoot, "data", "connection.json"), JSON.stringify({ mode: "managed", autoArchiveSuccessfulRuns: true }));
   }
 
-  async function fixtureState(webUrl: string): Promise<{ deleteRequests: number; followRequests: number; cancelledFollows: number; activeFollows: number }> {
+  async function fixtureState(webUrl: string): Promise<{ deleteRequests: number; unarchiveRequests: number; followRequests: number; cancelledFollows: number; activeFollows: number }> {
     return await (await fetch(`${webUrl}/__fixture_state`)).json();
   }
 
@@ -112,20 +112,58 @@ describe("RunManager Web orchestration", () => {
     expect((await fixtureState(started.webUrl!)).deleteRequests).toBe(1);
   });
 
-  it("retains a pre-existing workspace even when its new session is archived", async () => {
+  it("removes a disposable workspace this process did not create", async () => {
     await enableAutoArchive();
     const service = await manager.startService({ workspace });
     const registered = await rpc<{ workspace: { workspaceId: string }; created: boolean }>(service.webUrl!, "workspace/create", { request: { path: workspace } });
     expect(registered.created).toBe(true);
 
-    const started = await manager.start({ task: "existing workspace", workspace });
+    const started = await manager.start({ task: "legacy leftover", workspace });
     const completed = await manager.wait(started.runId, 2_000);
     expect(completed.sessionArchived).toBe(true);
     const baseline = await workspaceBaseline(service.webUrl!);
-    expect(baseline.items.map((item) => item.workspaceId)).toEqual([registered.workspace.workspaceId]);
-    expect(baseline.items[0]?.sessionIds).toContain(started.sessionId);
+    expect(baseline.items).toEqual([]);
     expect(baseline.archivedSessionIds).toContain(started.sessionId);
-    expect((await fixtureState(service.webUrl!)).deleteRequests).toBe(0);
+    expect((await fixtureState(service.webUrl!)).deleteRequests).toBe(1);
+  });
+
+  it("retains a workspace outside disposable roots even when its new session is archived", async () => {
+    await enableAutoArchive();
+    const repo = join(temporaryRoot, "repo");
+    await mkdir(repo);
+    const repoData = join(temporaryRoot, "repo-data");
+    await mkdir(repoData);
+    await writeFile(join(repoData, "connection.json"), JSON.stringify({ mode: "managed", autoArchiveSuccessfulRuns: true }));
+    const local = new RunManager({
+      dataDirectory: repoData,
+      allowedRoots: [temporaryRoot],
+      startupTimeoutMs: 2_000,
+      pollIntervalMs: 10,
+      openBrowser,
+      disposableRoots: [join(temporaryRoot, "scratch")],
+      commandFactory: ({ workspace: cwd }): HarnessCommand => ({
+        command: process.execPath,
+        args: [fixture],
+        cwd,
+        env: { ...process.env },
+      }),
+    });
+    try {
+      const service = await local.startService({ workspace: repo });
+      const registered = await rpc<{ workspace: { workspaceId: string }; created: boolean }>(service.webUrl!, "workspace/create", { request: { path: repo } });
+      expect(registered.created).toBe(true);
+
+      const started = await local.start({ task: "existing workspace", workspace: repo });
+      const completed = await local.wait(started.runId, 2_000);
+      expect(completed.sessionArchived).toBe(true);
+      const baseline = await workspaceBaseline(service.webUrl!);
+      expect(baseline.items.map((item) => item.workspaceId)).toEqual([registered.workspace.workspaceId]);
+      expect(baseline.items[0]?.sessionIds).toContain(started.sessionId);
+      expect(baseline.archivedSessionIds).toContain(started.sessionId);
+      expect((await fixtureState(service.webUrl!)).deleteRequests).toBe(0);
+    } finally {
+      await local.close();
+    }
   });
 
   it("retains the workspace when automatic archive is disabled", async () => {
@@ -246,8 +284,9 @@ describe("RunManager Web orchestration", () => {
     expect(completed.status).toBe("succeeded");
     expect(completed.sessionArchived).toBe(true);
     expect(completed.archiveError).toBeNull();
+    // 连接扫描与运行结束清理各读取一次 baseline，两次都会取消订阅。
     await vi.waitFor(async () => {
-      expect(await fixtureState(started.webUrl!)).toMatchObject({ followRequests: 1, cancelledFollows: 1, activeFollows: 0, deleteRequests: 1 });
+      expect(await fixtureState(started.webUrl!)).toMatchObject({ followRequests: 2, cancelledFollows: 2, activeFollows: 0, deleteRequests: 1 });
     });
     expect((await workspaceBaseline(started.webUrl!)).items).toEqual([]);
   });
@@ -311,28 +350,236 @@ describe("RunManager Web orchestration", () => {
     expect(list.items.some((item) => item.sessionId === started.sessionId)).toBe(true);
   });
 
-  it("archives cancelled runs and keeps failed runs visible", async () => {
+  it("archives failed and cancelled runs and cleans the shared workspace", async () => {
     await mkdir(join(temporaryRoot, "data"));
     await writeFile(join(temporaryRoot, "data", "connection.json"), JSON.stringify({ mode: "managed", autoArchiveSuccessfulRuns: true }));
 
     const failed = await manager.start({ task: "fail", workspace });
     const failedResult = await manager.wait(failed.runId, 2_000);
     expect(failedResult.status).toBe("failed");
-    expect(failedResult.sessionArchived).toBe(false);
+    expect(failedResult.sessionArchived).toBe(true);
+    // 失败会话归档后，一次性工作区登记立即被清理。
+    expect((await workspaceBaseline(failed.webUrl!)).items).toEqual([]);
 
     const cancelled = await manager.start({ task: "long task", workspace });
     const cancelledResult = await manager.cancel(cancelled.runId);
     expect(cancelledResult.status).toBe("cancelled");
     expect(cancelledResult.sessionArchived).toBe(true);
     const baseline = await workspaceBaseline(failed.webUrl!);
-    expect(baseline.items).toHaveLength(1);
-    expect(baseline.items[0]?.sessionIds).toEqual([failed.sessionId, cancelled.sessionId]);
-    expect(baseline.archivedSessionIds).toEqual([cancelled.sessionId]);
-    // The failed session is still visible, so the shared workspace is not cleaned up.
-    expect((await fixtureState(failed.webUrl!)).deleteRequests).toBe(0);
+    expect(baseline.items).toEqual([]);
+    expect(baseline.archivedSessionIds.sort()).toEqual([failed.sessionId, cancelled.sessionId].sort());
+    // 失败运行清理一次，取消运行重新登记后再清理一次。
+    expect((await fixtureState(failed.webUrl!)).deleteRequests).toBe(2);
   });
 
-  it("keeps a successful reused session visible", async () => {
+  it("retries workspace cleanup when a reused run finishes", async () => {
+    await mkdir(join(temporaryRoot, "data"));
+    await writeFile(join(temporaryRoot, "data", "connection.json"), JSON.stringify({ mode: "managed", autoArchiveSuccessfulRuns: true }));
+    // 第一次删除失败后恢复：模拟瞬时故障，验证复用运行结束后重试清理。
+    vi.stubEnv("FAKE_DSH_DELETE_FAILURES", "1");
+    const first = await manager.start({ task: "cleanup fails first", workspace });
+    const firstResult = await manager.wait(first.runId, 2_000);
+    expect(firstResult.sessionArchived).toBe(true);
+    expect(firstResult.archiveError).toEqual(expect.stringMatching(/workspace cleanup.*workspace deletion unavailable/i));
+
+    const second = await manager.start({ task: "follow-up", workspace, sessionId: first.sessionId });
+    const completed = await manager.wait(second.runId, 2_000);
+    expect(completed.status).toBe("succeeded");
+    expect(completed.sessionReused).toBe(true);
+    // 复用先取消归档再运行，结束后同样归档并清理。
+    expect(completed.sessionArchived).toBe(true);
+    const baseline = await workspaceBaseline(first.webUrl!);
+    expect(baseline.items).toEqual([]);
+    expect(baseline.archivedSessionIds).toEqual([first.sessionId]);
+    expect((await fixtureState(first.webUrl!)).deleteRequests).toBe(2);
+    expect((await fixtureState(first.webUrl!)).unarchiveRequests).toBe(1);
+  });
+
+  it("sweeps leftover disposable workspace registrations when connecting", async () => {
+    await enableAutoArchive();
+    const scratch = join(temporaryRoot, "scratch");
+    const repo = join(temporaryRoot, "repo");
+    await mkdir(join(scratch, "junk-a"), { recursive: true });
+    await mkdir(join(scratch, "junk-b"), { recursive: true });
+    await mkdir(repo);
+    const commandFactory = ({ workspace: cwd }: { workspace: string }): HarnessCommand => ({
+      command: process.execPath,
+      args: [fixture],
+      cwd,
+      env: { ...process.env },
+    });
+    const host = new RunManager({
+      dataDirectory: join(temporaryRoot, "sweep-data"),
+      allowedRoots: [temporaryRoot],
+      startupTimeoutMs: 2_000,
+      pollIntervalMs: 10,
+      openBrowser,
+      disposableRoots: [scratch],
+      commandFactory,
+    });
+    try {
+      const service = await host.startService({ workspace: repo });
+      // 预置两处一次性遗留（会话均已归档）与一处仓库登记。
+      const junkA = await rpc<{ workspace: { workspaceId: string } }>(service.webUrl!, "workspace/create", { request: { path: join(scratch, "junk-a") } });
+      const junkB = await rpc<{ workspace: { workspaceId: string } }>(service.webUrl!, "workspace/create", { request: { path: join(scratch, "junk-b") } });
+      const repoWs = await rpc<{ workspace: { workspaceId: string } }>(service.webUrl!, "workspace/create", { request: { path: repo } });
+      for (const junk of [junkA, junkB]) {
+        const session = await rpc<{ sessionId: string }>(service.webUrl!, "session/create", { request: { workspaceId: junk.workspace.workspaceId } });
+        await rpc(service.webUrl!, "workspace/archiveSession", { request: { sessionId: session.sessionId } });
+      }
+
+      // 新进程连接同一服务时触发一次后台扫描；开关经环境变量开启。
+      vi.stubEnv("DSH_MCP_AUTO_ARCHIVE", "true");
+      const attached = new RunManager({
+        dataDirectory: join(temporaryRoot, "sweep-attached-data"),
+        allowedRoots: [temporaryRoot],
+        externalWebUrl: new URL(service.webUrl!).origin,
+        pollIntervalMs: 10,
+        spawnProcess: vi.fn(() => { throw new Error("must not spawn"); }),
+        disposableRoots: [scratch],
+        // 测试里遗留登记是刚创建的；把扫描的最小年龄设为 0 以覆盖默认保护。
+        sweepMinAgeMs: 0,
+      });
+      try {
+        await attached.startService({ workspace: repo });
+        await vi.waitFor(async () => {
+          const baseline = await workspaceBaseline(service.webUrl!);
+          expect(baseline.items.map((item) => item.workspaceId)).toEqual([repoWs.workspace.workspaceId]);
+        });
+        expect((await fixtureState(service.webUrl!)).deleteRequests).toBe(2);
+      } finally {
+        await attached.close();
+      }
+    } finally {
+      await host.close();
+    }
+  });
+
+  it("keeps fresh empty registrations until they age past the sweep guard", async () => {
+    await enableAutoArchive();
+    const scratch = join(temporaryRoot, "scratch");
+    const repo = join(temporaryRoot, "repo");
+    await mkdir(join(scratch, "fresh-junk"), { recursive: true });
+    await mkdir(repo);
+    const commandFactory = ({ workspace: cwd }: { workspace: string }): HarnessCommand => ({
+      command: process.execPath,
+      args: [fixture],
+      cwd,
+      env: { ...process.env },
+    });
+    const host = new RunManager({
+      dataDirectory: join(temporaryRoot, "fresh-sweep-data"),
+      allowedRoots: [temporaryRoot],
+      startupTimeoutMs: 2_000,
+      pollIntervalMs: 10,
+      openBrowser,
+      disposableRoots: [scratch],
+      commandFactory,
+    });
+    try {
+      const service = await host.startService({ workspace: repo });
+      const fresh = await rpc<{ workspace: { workspaceId: string } }>(service.webUrl!, "workspace/create", { request: { path: join(scratch, "fresh-junk") } });
+      vi.stubEnv("DSH_MCP_AUTO_ARCHIVE", "true");
+
+      // 默认年龄保护下，刚创建的空登记不清理。
+      const guarded = new RunManager({
+        dataDirectory: join(temporaryRoot, "fresh-sweep-attached-data"),
+        allowedRoots: [temporaryRoot],
+        externalWebUrl: new URL(service.webUrl!).origin,
+        pollIntervalMs: 10,
+        spawnProcess: vi.fn(() => { throw new Error("must not spawn"); }),
+        disposableRoots: [scratch],
+      });
+      try {
+        await guarded.startService({ workspace: repo });
+        // 先确认扫描已读取过 baseline，再断言零删除，避免早读竞态。
+        await vi.waitFor(async () => {
+          expect((await fixtureState(service.webUrl!)).followRequests).toBeGreaterThanOrEqual(1);
+        });
+        expect((await fixtureState(service.webUrl!)).deleteRequests).toBe(0);
+        const baseline = await workspaceBaseline(service.webUrl!);
+        expect(baseline.items.map((item) => item.workspaceId)).toEqual([fresh.workspace.workspaceId]);
+      } finally {
+        await guarded.close();
+      }
+
+      // 年龄保护设为 0 后（模拟登记已老化），同一登记被清理。
+      const aged = new RunManager({
+        dataDirectory: join(temporaryRoot, "aged-sweep-attached-data"),
+        allowedRoots: [temporaryRoot],
+        externalWebUrl: new URL(service.webUrl!).origin,
+        pollIntervalMs: 10,
+        spawnProcess: vi.fn(() => { throw new Error("must not spawn"); }),
+        disposableRoots: [scratch],
+        sweepMinAgeMs: 0,
+      });
+      try {
+        await aged.startService({ workspace: repo });
+        await vi.waitFor(async () => {
+          expect((await workspaceBaseline(service.webUrl!)).items).toEqual([]);
+        });
+        expect((await fixtureState(service.webUrl!)).deleteRequests).toBe(1);
+      } finally {
+        await aged.close();
+      }
+    } finally {
+      await host.close();
+    }
+  });
+
+  it("skips the sweep when automatic archive is disabled", async () => {
+    await enableAutoArchive();
+    const scratch = join(temporaryRoot, "scratch");
+    const repo = join(temporaryRoot, "repo");
+    await mkdir(join(scratch, "stale-junk"), { recursive: true });
+    await mkdir(repo);
+    const commandFactory = ({ workspace: cwd }: { workspace: string }): HarnessCommand => ({
+      command: process.execPath,
+      args: [fixture],
+      cwd,
+      env: { ...process.env },
+    });
+    const host = new RunManager({
+      dataDirectory: join(temporaryRoot, "sweep-off-data"),
+      allowedRoots: [temporaryRoot],
+      startupTimeoutMs: 2_000,
+      pollIntervalMs: 10,
+      openBrowser,
+      disposableRoots: [scratch],
+      sweepMinAgeMs: 0,
+      commandFactory,
+    });
+    try {
+      const service = await host.startService({ workspace: repo });
+      await rpc(service.webUrl!, "workspace/create", { request: { path: join(scratch, "stale-junk") } });
+      const repoWs = await rpc<{ workspace: { workspaceId: string } }>(service.webUrl!, "workspace/create", { request: { path: repo } });
+      vi.stubEnv("DSH_MCP_AUTO_ARCHIVE", "false");
+      const attached = new RunManager({
+        dataDirectory: join(temporaryRoot, "sweep-off-attached-data"),
+        allowedRoots: [temporaryRoot],
+        externalWebUrl: new URL(service.webUrl!).origin,
+        pollIntervalMs: 10,
+        spawnProcess: vi.fn(() => { throw new Error("must not spawn"); }),
+        disposableRoots: [scratch],
+        sweepMinAgeMs: 0,
+      });
+      try {
+        await attached.startService({ workspace: repo });
+        // 给后台扫描留出执行时间；开关关闭时不得删除任何登记。
+        await new Promise<void>((resolveWait) => setTimeout(resolveWait, 200));
+        const baseline = await workspaceBaseline(service.webUrl!);
+        expect(baseline.items).toHaveLength(2);
+        expect(baseline.items.map((item) => item.workspaceId)).toContain(repoWs.workspace.workspaceId);
+        expect((await fixtureState(service.webUrl!)).deleteRequests).toBe(0);
+      } finally {
+        await attached.close();
+      }
+    } finally {
+      await host.close();
+    }
+  });
+
+  it("keeps a reused session visible when automatic archive is disabled", async () => {
     const first = await manager.start({ task: "first", workspace });
     await manager.wait(first.runId, 2_000);
     const serviceUrl = manager.listServices()[0]?.webUrl;
@@ -343,7 +590,7 @@ describe("RunManager Web orchestration", () => {
     await writeFile(join(dataDirectory, "connection.json"), JSON.stringify({
       mode: "external",
       url: serviceUrl,
-      autoArchiveSuccessfulRuns: true,
+      autoArchiveSuccessfulRuns: false,
     }));
     const attached = new RunManager({
       dataDirectory,

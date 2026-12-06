@@ -1,5 +1,6 @@
 import { createHash, randomUUID } from "node:crypto";
 import { realpath, mkdir, stat } from "node:fs/promises";
+import { homedir, tmpdir } from "node:os";
 import { isAbsolute, join, relative, resolve } from "node:path";
 import { spawn, type ChildProcess } from "node:child_process";
 import WebSocket from "ws";
@@ -34,6 +35,8 @@ const CANCEL_GRACE_MS = 5_000;
 const MAX_LOG_CHARACTERS = 100_000;
 // ponytail: 最多等待两分钟；若标题模型的超时更长，再按实际配置延长。
 const TITLE_WAIT_MS = 120_000;
+// 连接扫描跳过新创建的空登记：create 与首个会话之间不是原子操作，避免删掉他人或本插件刚建的工作区。
+const SWEEP_MIN_AGE_MS = 5 * 60_000;
 
 interface ServiceRecord {
   serviceId: string;
@@ -86,7 +89,7 @@ interface SessionSummary {
 }
 
 interface WorkspaceBaseline {
-  items: Array<{ workspaceId: string; sessionIds: string[] }>;
+  items: Array<{ workspaceId: string; path?: string; createdAt?: string; sessionIds: string[] }>;
   archivedSessionIds: string[];
 }
 
@@ -110,6 +113,13 @@ export interface RunManagerOptions {
   externalSessionMark?: boolean;
   /** Companion package directory; null disables the mark (also used by tests). */
   sessionMarkSource?: string | null;
+  /**
+   * Roots whose workspace registrations count as disposable; tests inject
+   * narrower roots. Defaults to the temp directories and ~/.codex/tmp.
+   */
+  disposableRoots?: string[];
+  /** Minimum age of empty workspace registrations the sweep may remove; tests inject 0. */
+  sweepMinAgeMs?: number;
 }
 
 function defaultSpawnProcess(command: HarnessCommand): ChildProcess {
@@ -139,6 +149,12 @@ function isWithin(root: string, candidate: string): boolean {
 
 function errorText(error: unknown): string {
   return error instanceof Error ? error.message : String(error);
+}
+
+/** Codex 自身可用 CODEX_HOME 重定位；其任务目录残留跟随该设置。 */
+function resolveCodexHome(): string {
+  const configured = process.env.CODEX_HOME?.trim();
+  return resolve(configured && configured !== "" ? configured : join(homedir(), ".codex"));
 }
 
 function recordText(value: unknown): string | null {
@@ -173,8 +189,11 @@ export class RunManager {
   private readonly starts = new Map<string, Promise<ServiceRecord>>();
   private readonly runs = new Map<string, RunRecord>();
   private readonly activeSessions = new Set<string>();
-  private readonly createdWorkspaces = new Set<string>();
   private readonly workspaceOperations = new Map<string, Promise<unknown>>();
+  private readonly sweptServices = new Set<string>();
+  private readonly disposableRootsOverride: string[] | null;
+  private readonly sweepMinAgeMs: number;
+  private disposableRootCache: string[] | null = null;
   private readonly dataDirectory: string;
   private readonly allowedRoots: string[];
   private readonly startupTimeoutMs: number;
@@ -198,6 +217,8 @@ export class RunManager {
     this.dshHome = resolve(options.dshHome ?? resolveExternalDshHome());
     this.externalSessionMark = options.externalSessionMark ?? resolveExternalSessionMark();
     this.sessionMarkSource = options.sessionMarkSource === undefined ? resolveSessionMarkSource() : options.sessionMarkSource;
+    this.disposableRootsOverride = options.disposableRoots === undefined ? null : options.disposableRoots.map((root) => resolve(root));
+    this.sweepMinAgeMs = options.sweepMinAgeMs ?? SWEEP_MIN_AGE_MS;
     this.connectionSetup = new ConnectionSetup(this.dataDirectory, options.externalWebUrl);
   }
 
@@ -257,6 +278,11 @@ export class RunManager {
         this.starts.delete(workspace);
       }
     }
+    if (!this.sweptServices.has(service.serviceId)) {
+      this.sweptServices.add(service.serviceId);
+      // 每个服务扫描一次；后台执行，不延迟 startService。失败时从集合移除，下次连接重试。
+      void this.sweepDisposableWorkspaces(service);
+    }
     if ((input.openBrowser ?? false) && service.webUrl !== null) {
       try {
         await this.openBrowserImpl(service.sourceUrl ?? service.webUrl);
@@ -314,7 +340,6 @@ export class RunManager {
     const workspaceResult = await this.rpc<{ workspace: { workspaceId: string }; created: boolean }>(service, "workspace/create", {
       request: { path: service.workspace },
     });
-    if (workspaceResult.created === true) this.createdWorkspaces.add(`${service.serviceId}:${workspaceResult.workspace.workspaceId}`);
     const requestedSessionId = input.sessionId?.trim();
     let sessionId: string;
     let startEventSeq = -1;
@@ -330,6 +355,12 @@ export class RunManager {
       if (summary.running) throw new Error(`Harness session is still running: ${requestedSessionId}`);
       sessionId = requestedSessionId;
       startEventSeq = summary.projections?.asOfSeq ?? -1;
+      // 复用的会话可能已被上次运行归档；先取消归档，否则 DSH 的归档门会静默拒绝模型步。
+      try {
+        await this.rpc(service, "workspace/unarchiveSession", { request: { sessionId } });
+      } catch {
+        // 旧版 DSH 缺少该接口时保持原行为；未归档的 id 幂等无写入。
+      }
     }
     const activeSessionKey = `${service.serviceId}:${sessionId}`;
     if (this.activeSessions.has(activeSessionKey)) throw new Error(`Harness session already has an active MCP run: ${sessionId}`);
@@ -561,7 +592,7 @@ export class RunManager {
         run.status = "succeeded";
         run.finishedAt = new Date();
       }
-      if ((run.status === "succeeded" || run.status === "cancelled") && !run.sessionReused) {
+      if (run.status === "succeeded" || run.status === "cancelled" || run.status === "failed") {
         const choice = await this.connectionSetup.getChoice();
         if (choice?.autoArchiveSuccessfulRuns) {
           try {
@@ -595,22 +626,103 @@ export class RunManager {
     }
   }
 
+  /**
+   * 归档后按「一次性路径 + 无活动会话」判定是否删除工作区登记；不再依赖本进程
+   * 是否创建过该工作区，跨进程遗留与历史残留同样会被清理。只移除登记，磁盘
+   * 目录、文件与会话历史始终保留。
+   */
   private async cleanEmptyWorkspace(service: ServiceRecord, run: RunRecord): Promise<void> {
-    const key = `${service.serviceId}:${run.workspaceId}`;
-    if (!this.createdWorkspaces.has(key)) return;
     if ([...this.runs.values()].some((other) => other.serviceId === run.serviceId && other.workspaceId === run.workspaceId && other.status === "running")) return;
+    if (!await this.isDisposableWorkspacePath(run.workspace)) return;
     const baseline = await this.workspaceBaseline(service);
     const workspace = baseline.items.find((item) => item.workspaceId === run.workspaceId);
-    if (workspace === undefined) {
-      this.createdWorkspaces.delete(key);
-      return;
-    }
-    if (!workspace.sessionIds.every((id) => baseline.archivedSessionIds.includes(id))) return;
+    if (workspace === undefined) return;
     const sessions = await this.rpc<{ items: SessionSummary[] }>(service, "session/list", { _request: {} });
-    if (sessions.items.some((session) => workspace.sessionIds.includes(session.sessionId) && session.running)) return;
+    for (const sessionId of workspace.sessionIds) {
+      if (sessions.items.some((session) => session.sessionId === sessionId && session.running)) return;
+      // 未归档且仍存在的会话挡住清理（例如空白会话或未归档的人工会话）；已删除的会话不挡。
+      if (!baseline.archivedSessionIds.includes(sessionId) && sessions.items.some((session) => session.sessionId === sessionId)) return;
+    }
     // shortcut: DSH 没有原子的“空时删除”接口；其他客户端并发创建时仍可能移出分组，文件和历史始终保留。
     await this.rpc(service, "workspace/delete", { request: { workspaceId: run.workspaceId } });
-    this.createdWorkspaces.delete(key);
+  }
+
+  /** 一次性目录：系统临时目录与 Codex 任务目录；测试可通过 disposableRoots 注入。 */
+  private async disposableWorkspaceRoots(): Promise<string[]> {
+    if (this.disposableRootsOverride !== null) {
+      // 注入根也按真实路径比较，否则符号链接根会静默永不匹配。
+      if (this.disposableRootCache === null) {
+        const roots: string[] = [];
+        for (const root of this.disposableRootsOverride) {
+          try { roots.push(await realpath(root)); }
+          catch { roots.push(root); }
+        }
+        this.disposableRootCache = roots;
+      }
+      return this.disposableRootCache;
+    }
+    if (this.disposableRootCache === null) {
+      const roots: string[] = [];
+      for (const candidate of [tmpdir(), "/tmp", join(resolveCodexHome(), "tmp")]) {
+        try { roots.push(await realpath(candidate)); } catch { /* 不存在的候选根忽略。 */ }
+      }
+      this.disposableRootCache = roots;
+    }
+    return this.disposableRootCache;
+  }
+
+  /** 工作区路径落在一次性目录（含仓库 .worktrees）内时，其登记可在归档后清理。 */
+  private async isDisposableWorkspacePath(workspace: string): Promise<boolean> {
+    if (workspace.includes("/.worktrees/")) return true;
+    if (process.platform === "win32" && workspace.includes("\\.worktrees\\")) return true;
+    const roots = await this.disposableWorkspaceRoots();
+    return roots.some((root) => isWithin(root, workspace));
+  }
+
+  /**
+   * 连接服务后扫描一次注册表，清理一次性路径下所有会话均已归档（或已删除）
+   * 且无运行中会话的残留登记。走 workspace 锁串行化，避免与本进程 createRun
+   * 的“登记尚无会话”窗口竞态；自动归档开关关闭时不扫描。
+   */
+  private async sweepDisposableWorkspaces(service: ServiceRecord): Promise<void> {
+    await this.withWorkspaceLock(service.serviceId, () => this.sweepDisposableWorkspacesUnlocked(service));
+  }
+
+  private async sweepDisposableWorkspacesUnlocked(service: ServiceRecord): Promise<void> {
+    const choice = await this.connectionSetup.getChoice();
+    if (choice?.autoArchiveSuccessfulRuns !== true) return;
+    try {
+      const baseline = await this.workspaceBaseline(service);
+      const sessions = await this.rpc<{ items: SessionSummary[] }>(service, "session/list", { _request: {} });
+      const runningIds = new Set(sessions.items.filter((session) => session.running).map((session) => session.sessionId));
+      const liveIds = new Set(sessions.items.map((session) => session.sessionId));
+      let failures = 0;
+      for (const workspace of baseline.items) {
+        try {
+          // 每次判定前重算占用路径，缩小与并发 start 的竞态窗口。
+          const busyPaths = new Set([...this.services.values()].map((entry) => entry.workspace));
+          for (const run of this.runs.values()) {
+            if (run.status === "running") busyPaths.add(run.workspace);
+          }
+          if (workspace.path === undefined || busyPaths.has(workspace.path) || !await this.isDisposableWorkspacePath(workspace.path)) continue;
+          if (workspace.sessionIds.length === 0) {
+            // 空登记只清理足够旧的：跳过刚 create 的窗口，降低跨进程竞态概率。
+            const createdAt = Date.parse(workspace.createdAt ?? "");
+            if (!Number.isFinite(createdAt) || Date.now() - createdAt < this.sweepMinAgeMs) continue;
+          }
+          if (workspace.sessionIds.some((sessionId) => runningIds.has(sessionId))) continue;
+          if (workspace.sessionIds.some((sessionId) => !baseline.archivedSessionIds.includes(sessionId) && liveIds.has(sessionId))) continue;
+          await this.rpc(service, "workspace/delete", { request: { workspaceId: workspace.workspaceId } });
+        } catch {
+          // 单个工作区失败不影响其余；整轮结束若有过失败，允许下次连接重试。
+          failures += 1;
+        }
+      }
+      if (failures > 0) this.sweptServices.delete(service.serviceId);
+    } catch {
+      // baseline 或会话列表读取失败：下次连接重试。
+      this.sweptServices.delete(service.serviceId);
+    }
   }
 
   /** 读取工作区流的第一份完整状态后取消订阅，保留 Cookie 认证。 */
@@ -649,7 +761,9 @@ export class RunManager {
           const baseline = message.value.value;
           if (!Array.isArray(baseline.items) || !Array.isArray(baseline.archivedSessionIds) ||
               !baseline.archivedSessionIds.every((id) => typeof id === "string") ||
-              !baseline.items.every((item) => typeof item.workspaceId === "string" && Array.isArray(item.sessionIds) && item.sessionIds.every((id) => typeof id === "string"))) {
+              !baseline.items.every((item) => typeof item.workspaceId === "string" && Array.isArray(item.sessionIds) && item.sessionIds.every((id) => typeof id === "string")
+                && (item.path === undefined || typeof item.path === "string")
+                && (item.createdAt === undefined || typeof item.createdAt === "string"))) {
             throw new Error("workspace/follow returned an invalid baseline.");
           }
           finish(null, baseline);

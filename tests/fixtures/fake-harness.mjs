@@ -7,6 +7,10 @@ const sessions = new Map();
 const archivedSessionIds = new Set();
 const workspaces = new Map();
 let deleteRequests = 0;
+// 让前 N 次删除失败后恢复，模拟瞬时故障；与全程失败的 FAKE_DSH_DELETE_ERROR 互补。
+let deleteFailuresLeft = Number.parseInt(process.env.FAKE_DSH_DELETE_FAILURES ?? "0", 10);
+if (!Number.isFinite(deleteFailuresLeft) || deleteFailuresLeft < 0) deleteFailuresLeft = 0;
+let unarchiveRequests = 0;
 let followRequests = 0;
 let cancelledFollows = 0;
 const activeFollows = new Set();
@@ -39,7 +43,7 @@ const server = createServer((request, response) => {
   if (request.method === "GET") {
     if (url.pathname === "/__fixture_state") {
       response.writeHead(200, { "content-type": "application/json" });
-      response.end(JSON.stringify({ deleteRequests, followRequests, cancelledFollows, activeFollows: activeFollows.size }));
+      response.end(JSON.stringify({ deleteRequests, unarchiveRequests, followRequests, cancelledFollows, activeFollows: activeFollows.size }));
       return;
     }
     response.writeHead(200, { "content-type": "text/html" });
@@ -78,6 +82,9 @@ const server = createServer((request, response) => {
       } else {
         deleteRequests++;
         if (process.env.FAKE_DSH_DELETE_ERROR) {
+          value = fail(rpcId, "DELETE_UNAVAILABLE", "workspace deletion unavailable");
+        } else if (deleteFailuresLeft > 0) {
+          deleteFailuresLeft--;
           value = fail(rpcId, "DELETE_UNAVAILABLE", "workspace deletion unavailable");
         } else if (!workspaces.has(args.request.workspaceId)) {
           value = fail(rpcId, "WORKSPACE_UNKNOWN", "unknown workspace");
@@ -166,6 +173,11 @@ const server = createServer((request, response) => {
         return;
       }
       archivedSessionIds.add(args.request.sessionId);
+      value = { archivedSessionIds: [...archivedSessionIds] };
+    } else if (method === "workspace/unarchiveSession") {
+      unarchiveRequests++;
+      // 真实实现：未归档的 id 幂等无写入；已归档的移出归档集合。
+      archivedSessionIds.delete(args?.request?.sessionId);
       value = { archivedSessionIds: [...archivedSessionIds] };
     } else {
       value = fail(rpcId, "METHOD_UNKNOWN", "unknown method");
