@@ -611,6 +611,74 @@ describe("RunManager Web orchestration", () => {
     }
   });
 
+  it("returns immediately and archives only after the subagent notification turn ends", async () => {
+    await enableAutoArchive();
+    const run = await manager.start({ task: "delegate", workspace });
+    const result = await manager.wait(run.runId, 2_000);
+    expect(result.status).toBe("succeeded");
+    expect(result.archiveError).toContain("workspace/session-active");
+    await new Promise((resolve) => setTimeout(resolve, 150));
+    expect((await workspaceBaseline(run.webUrl!)).archivedSessionIds).toEqual([]);
+    await rpc(run.webUrl!, "fixture/settle", { sessionId: run.sessionId });
+    await vi.waitFor(async () => {
+      expect((await workspaceBaseline(run.webUrl!)).archivedSessionIds).toContain(run.sessionId);
+    }, { timeout: 2_000 });
+    expect(await manager.get(run.runId)).toMatchObject({ sessionArchived: true, archiveError: null, assistantText: result.assistantText });
+    expect((await workspaceBaseline(run.webUrl!)).items).toEqual([]);
+  });
+
+  it("leaves a delegated session open after a new user message", async () => {
+    await enableAutoArchive();
+    const run = await manager.start({ task: "delegate", workspace });
+    await manager.wait(run.runId, 2_000);
+    await rpc(run.webUrl!, "fixture/settle", { sessionId: run.sessionId, manual: true });
+    await new Promise((resolve) => setTimeout(resolve, 300));
+    expect((await workspaceBaseline(run.webUrl!)).archivedSessionIds).toEqual([]);
+  });
+
+  it("cancels pending archive when auto-archive is switched off", async () => {
+    await enableAutoArchive();
+    const run = await manager.start({ task: "delegate", workspace });
+    await manager.wait(run.runId, 2_000);
+    await writeFile(join(temporaryRoot, "data", "connection.json"), JSON.stringify({ mode: "managed", autoArchiveSuccessfulRuns: false }));
+    await rpc(run.webUrl!, "fixture/settle", { sessionId: run.sessionId });
+    await new Promise((resolve) => setTimeout(resolve, 300));
+    expect((await workspaceBaseline(run.webUrl!)).archivedSessionIds).toEqual([]);
+  });
+
+  it("does not let the previous run archive a reused session", async () => {
+    await enableAutoArchive();
+    const first = await manager.start({ task: "delegate", workspace });
+    await manager.wait(first.runId, 2_000);
+    const second = await manager.start({ task: "follow up", workspace, sessionId: first.sessionId });
+    await rpc(first.webUrl!, "fixture/settle", { sessionId: first.sessionId });
+    expect((await manager.wait(second.runId, 2_000)).sessionArchived).toBe(true);
+    await new Promise((resolve) => setTimeout(resolve, 250));
+    expect((await manager.get(first.runId)).sessionArchived).toBe(false);
+  });
+
+  it("requires a fresh notice after another refusal for the same child", async () => {
+    await enableAutoArchive();
+    const run = await manager.start({ task: "delegate twice", workspace });
+    await manager.wait(run.runId, 2_000);
+    await rpc(run.webUrl!, "fixture/settle", { sessionId: run.sessionId });
+    await new Promise((resolve) => setTimeout(resolve, 450));
+    expect((await workspaceBaseline(run.webUrl!)).archivedSessionIds).toEqual([]);
+    await rpc(run.webUrl!, "fixture/settle", { sessionId: run.sessionId, context: true });
+    await vi.waitFor(async () => {
+      expect((await workspaceBaseline(run.webUrl!)).archivedSessionIds).toContain(run.sessionId);
+    }, { timeout: 2_000 });
+  });
+
+  it("rechecks the session revision after reading the notification", async () => {
+    await enableAutoArchive();
+    const run = await manager.start({ task: "delegate", workspace });
+    await manager.wait(run.runId, 2_000);
+    await rpc(run.webUrl!, "fixture/settle", { sessionId: run.sessionId, race: true });
+    await new Promise((resolve) => setTimeout(resolve, 400));
+    expect((await workspaceBaseline(run.webUrl!)).archivedSessionIds).toEqual([]);
+  });
+
   it("reports archive errors without failing the run", async () => {
     await mkdir(join(temporaryRoot, "data"));
     await writeFile(join(temporaryRoot, "data", "connection.json"), JSON.stringify({ mode: "managed", autoArchiveSuccessfulRuns: true }));

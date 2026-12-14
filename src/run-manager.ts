@@ -78,14 +78,19 @@ interface RunRecord {
 }
 
 interface RpcEnvelope<T> {
-  result: { ok: true; value: T } | { ok: false; error: { code: string; message: string } };
+  result: { ok: true; value: T } | { ok: false; error: { code: string; message: string; details?: { activity?: Array<{ kind: string; items?: Array<{ id: string }> }> } } };
+}
+
+class ActiveSubagentsError extends Error {
+  constructor(message: string, readonly ids: string[]) { super(message); }
 }
 
 interface SessionSummary {
   sessionId: string;
   running: boolean;
   blank: boolean;
-  projections?: { asOfSeq: number };
+  parentSessionId?: string;
+  projections?: { asOfSeq: number; values?: { userQuestions?: { active?: unknown[] }; inbox?: Record<string, unknown[]> } };
 }
 
 interface WorkspaceBaseline {
@@ -188,6 +193,7 @@ export class RunManager {
   private readonly serviceByWorkspace = new Map<string, string>();
   private readonly starts = new Map<string, Promise<ServiceRecord>>();
   private readonly runs = new Map<string, RunRecord>();
+  private readonly pendingArchives = new Map<string, RunRecord>();
   private readonly activeSessions = new Set<string>();
   private readonly workspaceOperations = new Map<string, Promise<unknown>>();
   private readonly sweptServices = new Set<string>();
@@ -355,6 +361,7 @@ export class RunManager {
       if (summary.running) throw new Error(`Harness session is still running: ${requestedSessionId}`);
       sessionId = requestedSessionId;
       startEventSeq = summary.projections?.asOfSeq ?? -1;
+      this.pendingArchives.delete(sessionId);
       // 复用的会话可能已被上次运行归档；先取消归档，否则 DSH 的归档门会静默拒绝模型步。
       try {
         await this.rpc(service, "workspace/unarchiveSession", { request: { sessionId } });
@@ -445,6 +452,7 @@ export class RunManager {
 
   /** Stops all Web services before the MCP server exits. */
   public async close(): Promise<void> {
+    this.pendingArchives.clear();
     await this.connectionSetup.close();
     await Promise.all([...this.services.values()].map(async (service) => {
       if (service.status === "running" || service.status === "starting") await this.terminate(service);
@@ -595,16 +603,10 @@ export class RunManager {
       if (run.status === "succeeded" || run.status === "cancelled" || run.status === "failed") {
         const choice = await this.connectionSetup.getChoice();
         if (choice?.autoArchiveSuccessfulRuns) {
-          try {
-            await this.rpc(service, "workspace/archiveSession", { request: { sessionId: run.sessionId } });
-            run.sessionArchived = true;
-            try {
-              await this.cleanEmptyWorkspace(service, run);
-            } catch (error) {
-              run.archiveError = `Workspace cleanup failed: ${errorText(error)}`;
-            }
-          } catch (error) {
-            run.archiveError = errorText(error);
+          const active = await this.archiveRun(service, run);
+          if (active) {
+            this.pendingArchives.set(run.sessionId, run);
+            void this.retryArchive(service, run, active);
           }
         }
       }
@@ -613,6 +615,89 @@ export class RunManager {
       run.error = errorText(error);
     }
     return this.runSnapshot(run);
+  }
+
+  private async archiveRun(service: ServiceRecord, run: RunRecord): Promise<string[] | undefined> {
+    try {
+      await this.rpc(service, "workspace/archiveSession", { request: { sessionId: run.sessionId } });
+      run.sessionArchived = true;
+      run.archiveError = null;
+      try {
+        await this.cleanEmptyWorkspace(service, run);
+      } catch (error) {
+        run.archiveError = `Workspace cleanup failed: ${errorText(error)}`;
+      }
+    } catch (error) {
+      run.archiveError = errorText(error);
+      if (error instanceof ActiveSubagentsError) return error.ids;
+    }
+    return undefined;
+  }
+
+  // 子代理停止后还会唤醒父会话。等通知轮结束，避免在两轮之间归档而阻止唤醒。
+  private async retryArchive(service: ServiceRecord, run: RunRecord, children: string[]): Promise<void> {
+    const { sessionId } = run;
+    const pending = () => this.pendingArchives.get(sessionId) === run && service.status === "running";
+    const deadline = Date.now() + 2 * 60 * 60_000;
+    let cursor = run.lastEventSeq;
+    let delay = this.pollIntervalMs * 10;
+    try {
+      while (pending() && Date.now() < deadline) {
+        await new Promise<void>((done) => setTimeout(done, delay).unref());
+        delay = Math.min(delay * 2, 30_000);
+        if (!pending()) return;
+        const list = await this.rpc<{ items: SessionSummary[] }>(service, "session/list", { _request: {} });
+        const summary = list.items.find((item) => item.sessionId === sessionId);
+        if (!summary) return;
+        const throughSeq = summary.projections?.asOfSeq ?? -1;
+        if (summary.running || throughSeq <= cursor) continue;
+        const page = await this.rpc<{ records: HistoryEvent[] }>(service, "session/page", {
+          request: { address: { kind: "session", sessionId }, throughSeq, maxMessages: 50 },
+        });
+        const events = page.records.map(({ event }) => event).filter((event) => event.seq > cursor);
+        // 历史缺页或其他用户接手时，旧任务不再有权归档。
+        if (events.length !== throughSeq - cursor ||
+            events.some((event, index) => event.seq !== cursor + index + 1)) return;
+        // DSH 报告所有活动后代，但只有直接子代理会通知当前会话。
+        const direct = children.filter((id) => {
+          const parent = list.items.find((item) => item.sessionId === id)?.parentSessionId;
+          return !parent || parent === sessionId;
+        });
+        if (!direct.length) return;
+        const remaining = new Set(direct);
+        let ended = false;
+        for (const event of events) {
+          if (event.type === "turn/end") ended = true;
+          if (event.type === "turn/start") ended = false;
+          if (event.type !== "user/message") continue;
+          const source = (event.data as { source?: { kind: string; senderSessionId?: string } } | null)?.source;
+          if (source && ["time-context", "runtime-context", "agent-instructions", "skill-catalog"].includes(source.kind)) continue;
+          if (!source?.senderSessionId || !children.includes(source.senderSessionId)) return;
+          if (source.kind === "subagent-settled") remaining.delete(source.senderSessionId);
+          else if (source.kind !== "agent-message") return;
+          ended = false;
+        }
+        if (!ended || remaining.size) continue;
+        const next = await this.withWorkspaceLock(service.serviceId, async () => {
+          if (!pending() || !(await this.connectionSetup.getChoice())?.autoArchiveSuccessfulRuns) return;
+          // 排队等锁期间，其他客户端也可能已提交下一轮。
+          const latest = await this.rpc<{ items: SessionSummary[] }>(service, "session/list", { _request: {} });
+          const current = latest.items.find((item) => item.sessionId === sessionId);
+          if (!pending() || !current || current.running || current.projections?.asOfSeq !== throughSeq) return;
+          const values = current.projections.values;
+          if (values?.userQuestions?.active?.length || Object.values(values?.inbox ?? {}).some((queue) => queue.length)) return;
+          return this.archiveRun(service, run);
+        });
+        if (!next) return;
+        // 同一个子代理可以再次启动，之前的通知不能抵扣新一轮。
+        cursor = throughSeq;
+        children = next;
+      }
+    } catch (error) {
+      run.archiveError = errorText(error);
+    } finally {
+      if (this.pendingArchives.get(sessionId) === run) this.pendingArchives.delete(sessionId);
+    }
   }
 
   // 创建会话与清理共用队列，避免检查为空后本插件又向该工作区创建会话。
@@ -879,7 +964,18 @@ export class RunManager {
     });
     if (!response.ok) throw new Error(`${method} failed over HTTP ${String(response.status)}: ${this.redactServiceText(service, await response.text())}`);
     const body = await response.json() as RpcEnvelope<T>;
-    if (!body.result.ok) throw new Error(this.redactServiceText(service, `${method} failed: ${body.result.error.code}: ${body.result.error.message}`));
+    if (!body.result.ok) {
+      const { code, message, details } = body.result.error;
+      const text = this.redactServiceText(service, `${method} failed: ${code}: ${message}`);
+      if (method === "workspace/archiveSession" && code === "workspace/session-active") {
+        const activity = details?.activity;
+        if (activity?.length && activity.every((item) => item.kind === "subagent")) {
+          const ids = activity.flatMap((item) => item.items?.map((child) => child.id) ?? []);
+          if (ids.length && ids.every((id) => typeof id === "string" && id)) throw new ActiveSubagentsError(text, ids);
+        }
+      }
+      throw new Error(text);
+    }
     return body.result.value;
   }
 
