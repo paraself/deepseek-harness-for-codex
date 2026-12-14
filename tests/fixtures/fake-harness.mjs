@@ -151,6 +151,22 @@ const server = createServer((request, response) => {
       const page = args.request;
       const events = sessions.get(page.address.sessionId)?.events ?? [];
       value = { records: events.filter(({ event }) => event.seq <= page.throughSeq), hasMore: false };
+      const session = sessions.get(page.address.sessionId);
+      if (session?.race) {
+        session.race = false;
+        events.push({ event: { seq: events.length, type: "user/message", data: { source: { kind: "user" } } } });
+      }
+    } else if (method === "fixture/settle") {
+      const session = sessions.get(args.sessionId);
+      const emit = (type, data) => session.events.push({ event: { type, seq: session.events.length, data } });
+      emit("turn/start", {});
+      if (args.context) emit("user/message", { source: { kind: "runtime-context" } });
+      if (args.race) session.race = true;
+      if (args.manual) emit("user/message", { source: { kind: "user" } });
+      emit("user/message", { source: { kind: "time-context" } });
+      emit("user/message", { source: { kind: "subagent-settled", senderSessionId: "child" } });
+      emit("turn/end", {});
+      value = {};
     } else if (method === "session/cancel") {
       const session = sessions.get(args.request.sessionId);
       session.running = false;
@@ -170,6 +186,14 @@ const server = createServer((request, response) => {
       if (process.env.FAKE_DSH_ARCHIVE_ERROR) {
         response.writeHead(200, { "content-type": "application/json" });
         response.end(JSON.stringify(fail(rpcId, "ARCHIVE_UNAVAILABLE", "archive unavailable")));
+        return;
+      }
+      const session = sessions.get(args.request.sessionId);
+      if (session.task.startsWith("delegate") && (session.attempts ?? 0) < (session.task === "delegate twice" ? 2 : 1)) {
+        session.attempts = (session.attempts ?? 0) + 1;
+        const failure = fail(rpcId, "workspace/session-active", "active (subagent)");
+        failure.result.error.details = { activity: [{ kind: "subagent", items: [{ id: "child" }] }] };
+        response.end(JSON.stringify(failure));
         return;
       }
       archivedSessionIds.add(args.request.sessionId);
