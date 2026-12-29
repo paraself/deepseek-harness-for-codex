@@ -34,6 +34,8 @@ export interface RunSnapshot {
   assistantText: string;
   lastEventSeq: number;
   error: string | null;
+  sessionDeleted: boolean;
+  deleteError: string | null;
   sessionArchived: boolean;
   /** 归档或后续工作区清理失败的原因，不改变任务成功状态。 */
   archiveError: string | null;
