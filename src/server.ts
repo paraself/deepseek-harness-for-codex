@@ -1,7 +1,8 @@
+import { localDeleteEnabled } from "./local-delete.js";
 import { McpServer } from "@modelcontextprotocol/sdk/server/mcp.js";
 import type { RequestId } from "@modelcontextprotocol/sdk/types.js";
 import { z } from "zod";
-import { inspectRuntime } from "./runtime.js";
+import { inspectRuntime, resolveDataDirectory } from "./runtime.js";
 import { RunManager } from "./run-manager.js";
 import type { SetupInputHandler } from "./setup.js";
 import { connectionModes, settingsDefinition, settingsReadSchema, settingsUpdateSchema, settingsValues, settingsValuesSchema } from "./native-settings.js";
@@ -177,6 +178,7 @@ export function createMcpServer(manager: RunManager = new RunManager()): McpServ
       const externalUrl = await manager.configuredExternalUrl();
       return result({
         ...inspectRuntime(externalUrl === undefined ? process.env : { ...process.env, DSH_MCP_WEB_URL: externalUrl }),
+        localDeleteEnabled: await localDeleteEnabled(resolveDataDirectory()),
         autoArchiveSuccessfulRuns: setup.autoArchiveSuccessfulRuns,
         setupStatus: setup.status,
         connectionMode: setup.mode,

@@ -1,5 +1,6 @@
 import { mkdtemp, mkdir, readFile, realpath, rm, stat, writeFile } from "node:fs/promises";
 import { randomUUID } from "node:crypto";
+import { createServer } from "node:net";
 import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
 import { fileURLToPath } from "node:url";
@@ -85,9 +86,96 @@ describe("RunManager Web orchestration", () => {
     await writeFile(join(temporaryRoot, "data", "connection.json"), JSON.stringify({ mode: "managed", autoArchiveSuccessfulRuns: true }));
   }
 
-  async function fixtureState(webUrl: string): Promise<{ deleteRequests: number; unarchiveRequests: number; followRequests: number; cancelledFollows: number; activeFollows: number }> {
+  async function fixtureState(webUrl: string): Promise<{ archiveRequests: number; promptRequestId: string; deleteRequests: number; unarchiveRequests: number; followRequests: number; cancelledFollows: number; activeFollows: number }> {
     return await (await fetch(`${webUrl}/__fixture_state`)).json();
   }
+
+  describe.skipIf(process.platform === "win32")("local delete", () => {
+    const requests: Array<{ sessionId: string; requestId: string; workspaceId?: string }> = [];
+    const server = createServer();
+    let reply: string;
+
+    beforeEach(async () => {
+      await enableAutoArchive();
+      const data = join(temporaryRoot, "data");
+      await writeFile(join(data, "local-delete.enabled"), "1");
+      const service = await manager.startService({ workspace });
+      requests.length = 0;
+      reply = JSON.stringify({ deleted: true });
+      server.on("connection", (socket) => {
+        let buffer = "";
+        socket.setEncoding("utf8").on("data", async (chunk) => {
+          buffer += chunk;
+          if (!buffer.endsWith("\n")) return;
+          const request = JSON.parse(buffer);
+          requests.push(request);
+          const { sessionId, workspaceId } = request;
+          if (workspaceId === undefined) {
+            socket.end(reply + "\n");
+            return;
+          }
+          try {
+            await rpc(service.webUrl!, "session/create", { request: { sessionId, workspaceId } });
+            socket.end(JSON.stringify({ created: true }) + "\n");
+          } catch (error) {
+            socket.end(JSON.stringify({ created: false, error: String(error) }) + "\n");
+          }
+        });
+      });
+      await new Promise<void>((resolve, reject) => {
+        server.once("error", reject);
+        server.listen(join(data, "delete.sock"), resolve);
+      });
+    });
+
+    afterEach(async () => {
+      await new Promise<void>((resolve) => server.close(() => resolve()));
+      server.removeAllListeners();
+    });
+
+    it.each([
+      ["task", "succeeded"],
+      ["fail", "failed"],
+      ["long task", "cancelled"],
+    ])("deletes a %s session once after termination", async (task, status) => {
+      const started = await manager.start({ task, workspace });
+      expect(started.sessionId).toMatch(/^session-[\da-f]{8}-[\da-f]{4}-4[\da-f]{3}-[89ab][\da-f]{3}-[\da-f]{12}$/i);
+      const ids = { sessionId: started.sessionId, requestId: (await fixtureState(started.webUrl!)).promptRequestId };
+      const create = { ...ids, workspaceId: expect.any(String) };
+      expect(requests).toStrictEqual([create]);
+      const result = status === "cancelled" ? await manager.cancel(started.runId) : await manager.wait(started.runId, 2_000);
+      expect(result).toMatchObject({ status, sessionDeleted: true, deleteError: null, sessionArchived: false });
+      await manager.wait(started.runId, 2_000);
+      const state = await fixtureState(started.webUrl!);
+      expect(state.archiveRequests).toBe(0);
+      expect(requests).toStrictEqual([create, ids]);
+    });
+
+    it.each([
+      [JSON.stringify({ deleted: false, error: "still active" }), /still active/],
+      ["invalid json", /.+/],
+    ] as const)("keeps the result without archiving when deletion reports %s", async (response, error) => {
+      reply = response;
+      const started = await manager.start({ task: "task", workspace });
+      const result = await manager.wait(started.runId, 2_000);
+      expect(result).toMatchObject({
+        status: "succeeded", assistantText: "completed:task", sessionArchived: false,
+        sessionDeleted: false, deleteError: expect.stringMatching(error),
+      });
+      expect(requests).toHaveLength(2);
+      expect((await fixtureState(started.webUrl!)).archiveRequests).toBe(0);
+    });
+
+    it("never deletes a reused session even if its id matches the generated format", async () => {
+      const service = await manager.startService({ workspace });
+      const { workspace: registered } = await rpc<{ workspace: { workspaceId: string } }>(service.webUrl!, "workspace/create", { request: { path: workspace } });
+      const sessionId = "session-" + randomUUID();
+      await rpc(service.webUrl!, "session/create", { request: { workspaceId: registered.workspaceId, sessionId } });
+      const started = await manager.start({ task: "follow-up", workspace, sessionId });
+      expect(await manager.wait(started.runId, 2_000)).toMatchObject({ status: "succeeded", sessionReused: true, sessionDeleted: false });
+      expect(requests).toHaveLength(0);
+    });
+  });
 
   it("removes its empty workspace registration while preserving the directory and archived history", async () => {
     await enableAutoArchive();

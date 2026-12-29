@@ -1,3 +1,4 @@
+import { localDeleteEnabled, localSession } from "./local-delete.js";
 import { createHash, randomUUID } from "node:crypto";
 import { realpath, mkdir, stat } from "node:fs/promises";
 import { homedir, tmpdir } from "node:os";
@@ -64,6 +65,10 @@ interface RunRecord {
   sessionId: string;
   sessionReused: boolean;
   startEventSeq: number;
+  localDelete: boolean;
+  requestId: string;
+  sessionDeleted: boolean;
+  deleteError: string | null;
   task: string;
   workspace: string;
   webUrl: string;
@@ -350,11 +355,23 @@ export class RunManager {
     const requestedSessionId = input.sessionId?.trim();
     let sessionId: string;
     let startEventSeq = -1;
+    const requestId = randomUUID();
+    const localDelete = await localDeleteEnabled(this.dataDirectory);
     if (requestedSessionId === undefined || requestedSessionId === "") {
-      const session = await this.rpc<{ sessionId: string }>(service, "session/create", {
-        request: { workspaceId: workspaceResult.workspace.workspaceId },
-      });
-      sessionId = session.sessionId;
+      const freshId = localDelete ? "session-" + randomUUID() : undefined;
+      // Web 创建接口不返回释放写锁的句柄。由配套模块持有新会话，Web 负责提交任务。
+      if (freshId) {
+        const created = await localSession(this.dataDirectory, {
+          sessionId: freshId, requestId, workspaceId: workspaceResult.workspace.workspaceId,
+        });
+        if (created.created !== true) throw new Error(created.error ?? "Local session creation failed");
+        sessionId = freshId;
+      } else {
+        const session = await this.rpc<{ sessionId: string }>(service, "session/create", {
+          request: { workspaceId: workspaceResult.workspace.workspaceId },
+        });
+        sessionId = session.sessionId;
+      }
     } else {
       const list = await this.rpc<{ items: SessionSummary[] }>(service, "session/list", { _request: {} });
       const summary = list.items.find((item) => item.sessionId === requestedSessionId);
@@ -376,7 +393,7 @@ export class RunManager {
     try {
       await this.rpc<{ accepted: true }>(service, "session/prompt", {
         request: {
-          requestId: randomUUID(),
+          requestId,
           sessionId,
           mode: "queue",
           content: [{ type: "text", text: task }],
@@ -400,6 +417,7 @@ export class RunManager {
       sessionId,
       sessionReused: requestedSessionId !== undefined && requestedSessionId !== "",
       startEventSeq,
+      requestId, localDelete, sessionDeleted: false, deleteError: null,
       task,
       workspace: service.workspace,
       webUrl: service.apiUrl ?? service.webUrl,
@@ -603,8 +621,8 @@ export class RunManager {
       }
       if (run.status === "succeeded" || run.status === "cancelled" || run.status === "failed") {
         const choice = await this.connectionSetup.getChoice();
-        if (choice?.autoArchiveSuccessfulRuns) {
-          const active = await this.archiveRun(service, run);
+        if (run.localDelete || choice?.autoArchiveSuccessfulRuns) {
+          const active = await this.finishSession(service, run);
           if (active) {
             this.pendingArchives.set(run.sessionId, run);
             void this.retryArchive(service, run, active);
@@ -618,7 +636,20 @@ export class RunManager {
     return this.runSnapshot(run);
   }
 
-  private async archiveRun(service: ServiceRecord, run: RunRecord): Promise<string[] | undefined> {
+  private async finishSession(service: ServiceRecord, run: RunRecord): Promise<string[] | undefined> {
+    if (run.localDelete) {
+      if (run.sessionReused) return;
+      try {
+        const result = await localSession(this.dataDirectory, { sessionId: run.sessionId, requestId: run.requestId });
+        run.sessionDeleted = result.deleted === true;
+        run.deleteError = result.error ?? (run.sessionDeleted ? null : "Session retained");
+        if (!run.sessionDeleted && result.children?.length) return result.children;
+        if (run.sessionDeleted) await this.cleanEmptyWorkspace(service, run);
+      } catch (err) {
+        run.deleteError = errorText(err);
+      }
+      return;
+    }
     try {
       await this.rpc(service, "workspace/archiveSession", { request: { sessionId: run.sessionId } });
       run.sessionArchived = true;
@@ -680,14 +711,14 @@ export class RunManager {
         }
         if (!ended || remaining.size) continue;
         const next = await this.withWorkspaceLock(service.serviceId, async () => {
-          if (!pending() || !(await this.connectionSetup.getChoice())?.autoArchiveSuccessfulRuns) return;
+          if (!pending() || (!run.localDelete && !(await this.connectionSetup.getChoice())?.autoArchiveSuccessfulRuns)) return;
           // 排队等锁期间，其他客户端也可能已提交下一轮。
           const latest = await this.rpc<{ items: SessionSummary[] }>(service, "session/list", { _request: {} });
           const current = latest.items.find((item) => item.sessionId === sessionId);
           if (!pending() || !current || current.running || current.projections?.asOfSeq !== throughSeq) return;
           const values = current.projections.values;
           if (values?.userQuestions?.active?.length || Object.values(values?.inbox ?? {}).some((queue) => queue.length)) return;
-          return this.archiveRun(service, run);
+          return this.finishSession(service, run);
         });
         if (!next) return;
         // 同一个子代理可以再次启动，之前的通知不能抵扣新一轮。
@@ -695,7 +726,8 @@ export class RunManager {
         children = next;
       }
     } catch (error) {
-      run.archiveError = errorText(error);
+      if (run.localDelete) run.deleteError = errorText(error);
+      else run.archiveError = errorText(error);
     } finally {
       if (this.pendingArchives.get(sessionId) === run) this.pendingArchives.delete(sessionId);
     }
@@ -1085,6 +1117,8 @@ export class RunManager {
       assistantText: run.assistantText,
       lastEventSeq: run.lastEventSeq,
       error: run.error === null ? null : this.redactServiceText(this.requireService(run.serviceId), run.error),
+      sessionDeleted: run.sessionDeleted,
+      deleteError: run.deleteError === null ? null : this.redactServiceText(this.requireService(run.serviceId), run.deleteError),
       sessionArchived: run.sessionArchived,
       archiveError: run.archiveError === null ? null : this.redactServiceText(this.requireService(run.serviceId), run.archiveError),
     };
