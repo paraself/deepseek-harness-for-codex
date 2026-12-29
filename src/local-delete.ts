@@ -13,7 +13,7 @@ export async function localDeleteEnabled(directory: string): Promise<boolean> {
 }
 
 // 仅通过本机私有目录中的 Unix socket 通知宿主，不把删除接口暴露到 Web。
-export async function localSession(directory: string, request: {sessionId: string; requestId: string; workspaceId?: string}) {
+export async function localSession(directory: string, request: {sessionId: string; requestId: string; workspaceId?: string | null}) {
   const socket = createConnection(join(directory, "delete.sock"));
   try {
     socket.setTimeout(10000, () => socket.destroy(new Error("Local DSH cleanup timed out")));

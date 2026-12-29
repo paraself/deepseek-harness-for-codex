@@ -401,6 +401,9 @@ export class RunManager {
       });
     } catch (error) {
       this.activeSessions.delete(activeSessionKey);
+      if (localDelete && !requestedSessionId) {
+        await localSession(this.dataDirectory, {sessionId, requestId, workspaceId:null}).catch(() => {});
+      }
       throw error;
     }
     if (input.openBrowser ?? false) {
@@ -730,6 +733,9 @@ export class RunManager {
       else run.archiveError = errorText(error);
     } finally {
       if (this.pendingArchives.get(sessionId) === run) this.pendingArchives.delete(sessionId);
+      if (run.localDelete && !run.sessionDeleted) {
+        await localSession(this.dataDirectory, {sessionId, requestId:run.requestId, workspaceId:null}).catch(() => {});
+      }
     }
   }
 

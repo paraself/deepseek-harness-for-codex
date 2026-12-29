@@ -109,6 +109,11 @@ const server = createServer((request, response) => {
     } else if (method === "session/prompt") {
       const prompt = args.request;
       promptRequestId = prompt.requestId;
+      if (prompt.content[0].text === "reject submission") {
+        response.writeHead(400);
+        response.end("rejected");
+        return;
+      }
       if (typeof prompt.requestId !== "string" || prompt.requestId.length === 0) throw new Error("missing requestId");
       const session = sessions.get(prompt.sessionId);
       session.running = true;

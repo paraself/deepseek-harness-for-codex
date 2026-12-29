@@ -11,20 +11,35 @@ const dir = join(homedir(), ".deep-seek-harness-mcp");
 const socketPath = join(dir, "delete.sock");
 const uuid = /^[a-f0-9]{8}-[a-f0-9]{4}-4[a-f0-9]{3}-[89ab][a-f0-9]{3}-[a-f0-9]{12}$/;
 
+const automaticSources = new Set(["time-context", "runtime-context", "agent-instructions", "skill-catalog", "subagent-settled", "agent-message"]);
+
+// 及时回答可能只生成工具结果，无法通过后续 user/message 识别，遇到提问就保留。
+function askedUser(type, data) {
+  return (type === "tool/call" || type === "tool/ptc-dispatch") && data?.name === "ask_user_question";
+}
+
 // 只认本次提交的首次请求。排队、重试和人工追加也会写入收件箱。
 export function ownTurn(events, requestId) {
   let seen = false;
+  let queued = false;
   let ended = false;
   for (const {type, data} of events) {
+    if (askedUser(type, data)) return false;
     if (type === "turn/start") ended = false;
     if (type === "turn/end" || type === "agent/error") ended = true;
     const messages = type === "agent/inbox/spliced" ? data.inserted ?? [] : type === "user/message" ? [data] : [];
     for (const {source} of messages) {
-      if (source?.kind === "user" && source.rpcId === requestId) seen = true;
-      else if (!["time-context", "runtime-context", "agent-instructions", "skill-catalog", "subagent-settled", "agent-message"].includes(source?.kind)) return false;
+      if (source?.kind === "user" && source.rpcId === requestId) {
+        // DSH 编辑排队消息时沿用 rpcId，但会再插入一次；只允许一次入队和一次实际消费。
+        if (seen) return false;
+        if (type === "agent/inbox/spliced") {
+          if (queued || data.removedCount) return false;
+          queued = true;
+        } else seen = true;
+      } else if (!automaticSources.has(source?.kind)) return false;
     }
   }
-  return seen && ended;
+  return (seen || queued) && ended;
 }
 
 // 只沿 DSH 的 subagent 关系向下，出现人工侧聊时整组保留。
@@ -45,11 +60,12 @@ function safeChild(cut) {
   if (cut.header.origin !== "subagent") return false;
   let ended = false;
   for (const event of cut.events.slice(cut.inheritedEventCount)) {
+    if (askedUser(event.type, event.data)) return false;
     if (event.type === "turn/start") ended = false;
     if (event.type === "turn/end") ended = true;
     const messages = event.type === "agent/inbox/spliced" ? event.data.inserted ?? [] :
       event.type === "user/message" ? [event.data] : [];
-    if (messages.some(m => !m.source || ["user","retry"].includes(m.source.kind))) return false;
+    if (messages.some(m => !automaticSources.has(m.source?.kind))) return false;
   }
   return ended;
 }
@@ -60,6 +76,11 @@ export function handler(ctx, installModelSelection) {
   return async ({sessionId, requestId, workspaceId}) => {
     if (typeof sessionId !== "string" || !sessionId.startsWith("session-") || !uuid.test(sessionId.slice(8)) ||
         typeof requestId !== "string" || !uuid.test(requestId)) throw new Error("invalid identity");
+    // 显式 null 撤销本次授权。旧模块也只会将它当作无效工作区，不会执行删除。
+    if (workspaceId === null) {
+      if (owned.get(sessionId)?.requestId === requestId) owned.delete(sessionId);
+      return {deleted:false};
+    }
     if (workspaceId !== undefined) {
       const workspace = registry.get(workspaceId);
       if (!workspace || owned.has(sessionId) || ctx.sessions.get(sessionId) || await ctx.sessionPersistence.stat(sessionId))
@@ -85,12 +106,17 @@ export function handler(ctx, installModelSelection) {
     const entry = owned.get(sessionId);
     if (!entry || entry.requestId !== requestId || entry.busy) return {error:"Not owned"};
     entry.busy = true;
+    let retry = false;
     try {
+      if (!ctx.sessionPersistence.capabilities().delete) return {error:"Deletion unsupported"};
       const {agent} = entry.handle;
       const activity = await ctx.waterfall("workspace/session-activity", {sessionId}, () => Promise.resolve([]));
+      if (registry.pinnedSessionIds.includes(sessionId) || registry.archivedSessionIds.includes(sessionId) ||
+          !ownTurn(agent.session.snapshotEvents(), requestId)) return {error:"Session protected"};
       if (activity.length) {
         const children = activity.flatMap(a => a.kind === "subagent" ? a.items.map(i => i.id) : []);
-        return {error:"Session active", children};
+        retry = children.length > 0 && activity.every(a => a.kind === "subagent");
+        return {error:"Session active", children:retry ? children : []};
       }
       if (agent.status !== "idle" || agent.inbox.nextStep.length || agent.inbox.nextTurn.length ||
           registry.pinnedSessionIds.includes(sessionId) || registry.archivedSessionIds.includes(sessionId) ||
@@ -103,7 +129,7 @@ export function handler(ctx, installModelSelection) {
             (await ctx.waterfall("workspace/session-activity", {sessionId:id}, () => Promise.resolve([]))).length)
           return {error:"Protected or active session"};
       }
-      if (agent.status !== "idle" || agent.session.seq !== count) return {error:"New input"};
+      if (owned.get(sessionId) !== entry || agent.status !== "idle" || agent.session.seq !== count) return {error:"New input"};
       owned.delete(sessionId);
       await entry.handle.dispose();
       // 不使用会递归停止并删除侧聊的 deleteSession。只锁住已经核对的会话，锁内复查所有历史再删除。
@@ -143,7 +169,11 @@ export function handler(ctx, installModelSelection) {
         }
       }
       return gone.includes(sessionId) ? {deleted:true} : {error:"Session protected during cleanup"};
-    } finally { entry.busy = false; }
+    } finally {
+      // 最终保留时仅撤销删除资格，不能中断已由用户接手的会话。
+      if (!retry && owned.get(sessionId) === entry) owned.delete(sessionId);
+      entry.busy = false;
+    }
   };
 }
 

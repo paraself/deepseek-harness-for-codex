@@ -110,7 +110,7 @@ describe("RunManager Web orchestration", () => {
           const request = JSON.parse(buffer);
           requests.push(request);
           const { sessionId, workspaceId } = request;
-          if (workspaceId === undefined) {
+          if (workspaceId == null) {
             socket.end(reply + "\n");
             return;
           }
@@ -164,6 +164,12 @@ describe("RunManager Web orchestration", () => {
       });
       expect(requests).toHaveLength(2);
       expect((await fixtureState(started.webUrl!)).archiveRequests).toBe(0);
+    });
+
+    it("revokes deletion when prompt submission fails", async () => {
+      await expect(manager.start({task:"reject submission", workspace})).rejects.toThrow("rejected");
+      expect(requests).toHaveLength(2);
+      expect(requests[1]).toEqual({...requests[0], workspaceId:null});
     });
 
     it("never deletes a reused session even if its id matches the generated format", async () => {
