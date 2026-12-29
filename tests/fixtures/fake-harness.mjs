@@ -147,7 +147,12 @@ const server = createServer((request, response) => {
         blank: session.events.length === 0,
         projections: { asOfSeq: session.events.at(-1)?.event.seq ?? -1, values: { title: session.title } },
       })) };
-    } else if (method === "session/page") {
+    } else if (method === "session/page" || method === "session/events") {
+      if (method !== (process.env.FAKE_DSH_EVENTS ? "session/events" : "session/page")) {
+        response.writeHead(404);
+        response.end("not found");
+        return;
+      }
       const page = args.request;
       const events = sessions.get(page.address.sessionId)?.events ?? [];
       value = { records: events.filter(({ event }) => event.seq <= page.throughSeq), hasMore: false };

@@ -177,6 +177,7 @@ export function createMcpServer(manager: RunManager = new RunManager()): McpServ
       const externalUrl = await manager.configuredExternalUrl();
       return result({
         ...inspectRuntime(externalUrl === undefined ? process.env : { ...process.env, DSH_MCP_WEB_URL: externalUrl }),
+        autoArchiveSuccessfulRuns: setup.autoArchiveSuccessfulRuns,
         setupStatus: setup.status,
         connectionMode: setup.mode,
       });

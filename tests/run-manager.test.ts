@@ -335,7 +335,8 @@ describe("RunManager Web orchestration", () => {
     expect(completed.lastEventSeq).toBeGreaterThanOrEqual(3);
   });
 
-  it("archives a newly-created successful session when enabled", async () => {
+  it.each(["page", "events"])("archives a newly-created successful session via session/%s", async (endpoint) => {
+    if (endpoint === "events") vi.stubEnv("FAKE_DSH_EVENTS", "1");
     await mkdir(join(temporaryRoot, "data"));
     await writeFile(join(temporaryRoot, "data", "connection.json"), JSON.stringify({ mode: "managed", autoArchiveSuccessfulRuns: true }));
 
@@ -611,7 +612,8 @@ describe("RunManager Web orchestration", () => {
     }
   });
 
-  it("returns immediately and archives only after the subagent notification turn ends", async () => {
+  it.each(["page", "events"])("returns immediately and archives only after the subagent notification turn ends via session/%s", async (endpoint) => {
+    if (endpoint === "events") vi.stubEnv("FAKE_DSH_EVENTS", "1");
     await enableAutoArchive();
     const run = await manager.start({ task: "delegate", workspace });
     const result = await manager.wait(run.runId, 2_000);
@@ -696,7 +698,8 @@ describe("RunManager Web orchestration", () => {
     }
   });
 
-  it("prefixes the generated title after the DSH title provider finishes", async () => {
+  it.each(["page", "events"])("prefixes the generated title after the DSH title provider finishes via session/%s", async (endpoint) => {
+    if (endpoint === "events") vi.stubEnv("FAKE_DSH_EVENTS", "1");
     const started = await manager.start({ task: "title-provider", workspace });
     await manager.wait(started.runId, 2_000);
 
