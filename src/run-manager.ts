@@ -48,6 +48,7 @@ interface ServiceRecord {
   browserError: string | null;
   /** Whether the DSH instance mounted the Codex row mark (titles then use the invisible marker). */
   sessionMark: boolean;
+  historyMethod?: "session/events" | "session/page";
   startedAt: Date;
   stoppedAt: Date | null;
   child: ChildProcess | null;
@@ -577,7 +578,7 @@ export class RunManager {
       const list = await this.rpc<{ items: SessionSummary[] }>(service, "session/list", { _request: {} });
       const summary = list.items.find((item) => item.sessionId === run.sessionId);
       if (summary === undefined) throw new Error(`Harness session disappeared: ${run.sessionId}`);
-      const page = await this.rpc<{ records: HistoryEvent[] }>(service, "session/page", {
+      const page = await this.rpc<{ records: HistoryEvent[] }>(service, service.historyMethod ?? "session/events", {
         request: {
           address: { kind: "session", sessionId: run.sessionId },
           throughSeq: summary.projections?.asOfSeq ?? -1,
@@ -651,7 +652,7 @@ export class RunManager {
         if (!summary) return;
         const throughSeq = summary.projections?.asOfSeq ?? -1;
         if (summary.running || throughSeq <= cursor) continue;
-        const page = await this.rpc<{ records: HistoryEvent[] }>(service, "session/page", {
+        const page = await this.rpc<{ records: HistoryEvent[] }>(service, service.historyMethod ?? "session/events", {
           request: { address: { kind: "session", sessionId }, throughSeq, maxMessages: 50 },
         });
         const events = page.records.map(({ event }) => event).filter((event) => event.seq > cursor);
@@ -906,7 +907,7 @@ export class RunManager {
         const list = await this.rpc<{ items: SessionSummary[] }>(service, "session/list", { _request: {} });
         const summary = list.items.find((item) => item.sessionId === sessionId);
         if (summary === undefined) return;
-        const page = await this.rpc<{ records: HistoryEvent[] }>(service, "session/page", {
+        const page = await this.rpc<{ records: HistoryEvent[] }>(service, service.historyMethod ?? "session/events", {
           request: { address: { kind: "session", sessionId }, throughSeq: summary.projections?.asOfSeq ?? -1, maxMessages: 50 },
         });
         for (const { event } of page.records) {
@@ -951,7 +952,7 @@ export class RunManager {
     await this.rpc(service, "session/rename", { request: { sessionId, title: sessionTitle(false, title) } });
   }
 
-  private async rpc<T>(service: ServiceRecord, method: string, args: Record<string, unknown>): Promise<T> {
+  private async rpc<T>(service: ServiceRecord, method: string, args: Record<string, unknown>, allowFallback = true): Promise<T> {
     if (service.apiUrl === null) throw new Error("Harness Web service has no URL.");
     const response = await fetch(`${service.apiUrl}/api/${method}`, {
       method: "POST",
@@ -962,6 +963,11 @@ export class RunManager {
       body: JSON.stringify({ type: "client-request", rpcId: `mcp-${randomUUID()}`, method, payload: { args } }),
       signal: AbortSignal.timeout(15_000),
     });
+    // DSH 0.4 将 page 更名为 events。只在路由不存在时回退，避免掩盖鉴权或服务错误。
+    if (allowFallback && response.status === 404 && (method === "session/events" || method === "session/page")) {
+      await response.body?.cancel();
+      return this.rpc<T>(service, method === "session/events" ? "session/page" : "session/events", args, false);
+    }
     if (!response.ok) throw new Error(`${method} failed over HTTP ${String(response.status)}: ${this.redactServiceText(service, await response.text())}`);
     const body = await response.json() as RpcEnvelope<T>;
     if (!body.result.ok) {
@@ -976,6 +982,7 @@ export class RunManager {
       }
       throw new Error(text);
     }
+    if (method === "session/page" || method === "session/events") service.historyMethod = method;
     return body.result.value;
   }
 
