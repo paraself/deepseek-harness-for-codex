@@ -435,6 +435,15 @@ export class RunManager {
       archiveError: null,
     };
     this.runs.set(run.runId, run);
+    // 宿主会独立清理会话。调用方延迟取结果时先在本进程保存终态。
+    if (localDelete && !run.sessionReused) {
+      const collect = async () => {
+        if (run.status !== "running" || service.status !== "running") return;
+        await this.refresh(run).catch(() => {});
+        if (run.status === "running") setTimeout(collect, this.pollIntervalMs * 30).unref();
+      };
+      setTimeout(collect, this.pollIntervalMs * 30).unref();
+    }
     if (!run.sessionReused) void this.prefixSessionTitle(service, sessionId);
     return run;
   }
@@ -598,6 +607,13 @@ export class RunManager {
     try {
       const list = await this.rpc<{ items: SessionSummary[] }>(service, "session/list", { _request: {} });
       const summary = list.items.find((item) => item.sessionId === run.sessionId);
+      if (summary === undefined && run.localDelete && !run.sessionReused) {
+        run.status = "failed";
+        run.finishedAt = new Date();
+        run.error = "Session disappeared before the result could be collected.";
+        this.releaseSession(run);
+        return this.runSnapshot(run);
+      }
       if (summary === undefined) throw new Error(`Harness session disappeared: ${run.sessionId}`);
       const page = await this.rpc<{ records: HistoryEvent[] }>(service, service.historyMethod ?? "session/events", {
         request: {
@@ -610,21 +626,27 @@ export class RunManager {
       run.lastEventSeq = events.reduce((highest, entry) => Math.max(highest, entry.event.seq), run.lastEventSeq);
       run.assistantText = assistantText(events);
       const agentError = [...events].reverse().find((entry) => entry.event.type === "agent/error");
-      const turnEnded = events.some((entry) => entry.event.type === "turn/end");
-      if (agentError !== undefined) {
+      // DSH 0.4 只在实时通道发 agent/error，持久化历史通过 turn/end 记录结果。
+      const turnEnded = [...events].reverse().find((entry) => entry.event.type === "turn/end");
+      const reason = (turnEnded?.event.data as { reason?: { kind?: string; error?: unknown } } | null)?.reason;
+      const failure = reason?.kind === "interrupted" ? "DeepSeek Harness session interrupted."
+        : reason?.kind === "blocked" ? "DeepSeek Harness blocked the task."
+        : reason?.kind === "max-tokens" ? "DeepSeek Harness reached the output token limit."
+        : null;
+      if (agentError !== undefined || (!summary.running && (reason?.kind === "error" || failure !== null))) {
         run.status = "failed";
-        run.error = recordText(agentError.event.data) ?? "DeepSeek Harness reported an agent error.";
+        run.error = failure ?? recordText(reason?.error ?? agentError?.event.data) ?? "DeepSeek Harness reported an agent error.";
         run.finishedAt = new Date();
-      } else if (run.cancelRequested && (summary === undefined || !summary.running)) {
+      } else if ((run.cancelRequested || reason?.kind === "aborted") && !summary.running) {
         run.status = "cancelled";
         run.finishedAt = new Date();
-      } else if (turnEnded && (summary === undefined || !summary.running)) {
+      } else if (turnEnded && !summary.running) {
         run.status = "succeeded";
         run.finishedAt = new Date();
       }
       if (run.status === "succeeded" || run.status === "cancelled" || run.status === "failed") {
         const choice = await this.connectionSetup.getChoice();
-        if (run.localDelete || choice?.autoArchiveSuccessfulRuns) {
+        if (reason?.kind !== "interrupted" && (run.localDelete || choice?.autoArchiveSuccessfulRuns)) {
           const active = await this.finishSession(service, run);
           if (active) {
             this.pendingArchives.set(run.sessionId, run);
