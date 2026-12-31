@@ -629,10 +629,13 @@ export class RunManager {
       // DSH 0.4 只在实时通道发 agent/error，持久化历史通过 turn/end 记录结果。
       const turnEnded = [...events].reverse().find((entry) => entry.event.type === "turn/end");
       const reason = (turnEnded?.event.data as { reason?: { kind?: string; error?: unknown } } | null)?.reason;
-      if (agentError !== undefined || (!summary.running && (reason?.kind === "error" || reason?.kind === "interrupted"))) {
+      const failure = reason?.kind === "interrupted" ? "DeepSeek Harness session interrupted."
+        : reason?.kind === "blocked" ? "DeepSeek Harness blocked the task."
+        : reason?.kind === "max-tokens" ? "DeepSeek Harness reached the output token limit."
+        : null;
+      if (agentError !== undefined || (!summary.running && (reason?.kind === "error" || failure !== null))) {
         run.status = "failed";
-        run.error = reason?.kind === "interrupted" ? "DeepSeek Harness session interrupted."
-          : recordText(reason?.error ?? agentError?.event.data) ?? "DeepSeek Harness reported an agent error.";
+        run.error = failure ?? recordText(reason?.error ?? agentError?.event.data) ?? "DeepSeek Harness reported an agent error.";
         run.finishedAt = new Date();
       } else if ((run.cancelRequested || reason?.kind === "aborted") && !summary.running) {
         run.status = "cancelled";

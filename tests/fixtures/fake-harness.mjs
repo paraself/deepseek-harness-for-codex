@@ -132,9 +132,9 @@ const server = createServer((request, response) => {
       session.events.push({ event: { type: "turn/start", seq: session.events.length, data: {} } });
       setTimeout(() => {
         if (!session.running) return;
-        if (["error", "aborted", "interrupted"].includes(session.task)) {
+        if (["error", "aborted", "interrupted", "blocked", "max-tokens"].includes(session.task)) {
           const reason = session.task === "error" ? {kind:"error", error:{message:"structured failure", code:"UNKNOWN"}}
-            : session.task === "aborted" ? {kind:"aborted", reason:{kind:"user"}} : {kind:"interrupted"};
+            : session.task === "aborted" ? {kind:"aborted", reason:{kind:"user"}} : {kind:session.task};
           session.events.push({ event: { type:"turn/end", seq:session.events.length, data:{reason} } });
           session.running = false;
           return;

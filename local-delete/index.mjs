@@ -68,12 +68,14 @@ function safeChild(cut) {
 }
 
 // 重启后没有 live inbox，从日志判断是否还有待处理消息。
+function interrupted(events) {
+  return events.some(({type, data}) => type === "turn/end" && data?.reason?.kind === "interrupted");
+}
+
 function settled(events) {
   let pending = 0, ended = false;
   for (const {type, data} of events) {
     if (type === "turn/start" || type === "user/message" || type === "agent/inbox/spliced") ended = false;
-    // 崩溃恢复生成的结束标记不代表任务已完成。
-    if (type === "turn/end" && data?.reason?.kind === "interrupted") return false;
     if (type === "agent/inbox/spliced") pending += data.inserted.length - (data.removedCount ?? 0);
     if (type === "turn/end" || type === "agent/error") ended = true;
   }
@@ -147,6 +149,10 @@ export function handler(ctx, installModelSelection, directory, enabled = async (
       try {
         if (cut && cut.source !== "prepared") return {error:"Session reopened"};
         const events = cut ? cut.events : agent.session.snapshotEvents();
+        if (interrupted(events)) {
+          retry = false;
+          return {error:"Interrupted session"};
+        }
         if (!ownTurn(events, requestId)) {
           if (settled(events) || events.some(e => askedUser(e.type, e.data))) retry = false;
           return {error:"Session protected"};
@@ -183,7 +189,12 @@ export function handler(ctx, installModelSelection, directory, enabled = async (
           try {
             if (cut.source !== "prepared" || cut.header.id !== id || cut.persistedEventCount !== cut.cursor + 1 ||
                 cut.events.length !== cut.persistedEventCount) return {error:"Incomplete history"};
-            if (!settled(cut.events.slice(cut.inheritedEventCount))) return {error:"Not finished"};
+            const ownEvents = cut.events.slice(cut.inheritedEventCount);
+            if (interrupted(ownEvents)) {
+              retry = false;
+              return {error:"Interrupted session"};
+            }
+            if (!settled(ownEvents)) return {error:"Not finished"};
             if (id === sessionId ? cut.persistedEventCount !== count || !ownTurn(cut.events, requestId)
                   : !safeChild(cut)) {
               retry = false;

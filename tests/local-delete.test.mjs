@@ -74,14 +74,16 @@ test("never retry a deleted root after detach failed", async ({onTestFinished}) 
   expect(deleted).toEqual([sessionId]);
 });
 
-test("retain interrupted history after a crash", async () => {
-  const {ctx, sessionId, requestId, events, deleted} = fixture();
-  events.at(-1).data = {reason:{kind:"interrupted"}};
+for (const child of [true,false]) test("revoke interrupted history, child=" + child, async () => {
+  const {ctx, sessionId, requestId, events, deleted, headers, childEvents} = fixture();
+  if (child) headers.push({header:{id:"other", origin:"subagent", parentSession:sessionId}});
+  (child ? childEvents : events).at(-1).data = {reason:{kind:"interrupted"}};
   const run = handler(ctx, () => {});
   await run({sessionId,requestId,workspaceId:"w"});
   await run.sweep();
   await run.sweep();
   expect(deleted).toEqual([]);
+  expect(await run({sessionId,requestId})).toEqual({error:"Not owned"});
 });
 
 for (const reason of ["completed", "error", "aborted"]) {

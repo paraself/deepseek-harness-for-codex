@@ -166,11 +166,13 @@ describe("RunManager Web orchestration", () => {
       expect((await fixtureState(started.webUrl!)).archiveRequests).toBe(0);
     });
 
-    it.each([["error","failed"], ["aborted","cancelled"], ["interrupted","failed"]])(
+    it.each([["error","failed"], ["aborted","cancelled"], ["interrupted","failed"], ["blocked","failed"], ["max-tokens","failed"]])(
       "reads DSH 0.4 turn/end reason %s", async (task, status) => {
         const started = await manager.start({task, workspace});
         const result = await manager.wait(started.runId, 2000);
         expect(result).toMatchObject({status, sessionDeleted:task !== "interrupted"});
+        if (task === "blocked") expect(result.error).toContain("blocked");
+        if (task === "max-tokens") expect(result.error).toContain("token limit");
         if (task === "error") expect(result.error).toBe("structured failure");
         expect(requests).toHaveLength(task === "interrupted" ? 1 : 2);
       },
