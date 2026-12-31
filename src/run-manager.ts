@@ -435,6 +435,15 @@ export class RunManager {
       archiveError: null,
     };
     this.runs.set(run.runId, run);
+    // 宿主会独立清理会话。调用方延迟取结果时先在本进程保存终态。
+    if (localDelete && !run.sessionReused) {
+      const collect = async () => {
+        if (run.status !== "running" || service.status !== "running") return;
+        await this.refresh(run).catch(() => {});
+        if (run.status === "running") setTimeout(collect, this.pollIntervalMs * 30).unref();
+      };
+      setTimeout(collect, this.pollIntervalMs * 30).unref();
+    }
     if (!run.sessionReused) void this.prefixSessionTitle(service, sessionId);
     return run;
   }
@@ -598,6 +607,13 @@ export class RunManager {
     try {
       const list = await this.rpc<{ items: SessionSummary[] }>(service, "session/list", { _request: {} });
       const summary = list.items.find((item) => item.sessionId === run.sessionId);
+      if (summary === undefined && run.localDelete && !run.sessionReused) {
+        run.status = "failed";
+        run.finishedAt = new Date();
+        run.error = "Session disappeared before the result could be collected.";
+        this.releaseSession(run);
+        return this.runSnapshot(run);
+      }
       if (summary === undefined) throw new Error(`Harness session disappeared: ${run.sessionId}`);
       const page = await this.rpc<{ records: HistoryEvent[] }>(service, service.historyMethod ?? "session/events", {
         request: {

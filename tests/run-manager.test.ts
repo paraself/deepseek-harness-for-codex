@@ -166,6 +166,14 @@ describe("RunManager Web orchestration", () => {
       expect((await fixtureState(started.webUrl!)).archiveRequests).toBe(0);
     });
 
+    it("collects the result even when the caller delays polling", async () => {
+      const started = await manager.start({ task:"task", workspace });
+      await vi.waitFor(() => expect(requests).toHaveLength(2), {timeout:2000});
+      expect(await manager.get(started.runId)).toMatchObject({
+        status:"succeeded", assistantText:"completed:task", sessionDeleted:true,
+      });
+    });
+
     it("revokes deletion when prompt submission fails", async () => {
       await expect(manager.start({task:"reject submission", workspace})).rejects.toThrow("rejected");
       expect(requests).toHaveLength(2);
