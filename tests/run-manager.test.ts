@@ -166,6 +166,16 @@ describe("RunManager Web orchestration", () => {
       expect((await fixtureState(started.webUrl!)).archiveRequests).toBe(0);
     });
 
+    it.each([["error","failed"], ["aborted","cancelled"], ["interrupted","failed"]])(
+      "reads DSH 0.4 turn/end reason %s", async (task, status) => {
+        const started = await manager.start({task, workspace});
+        const result = await manager.wait(started.runId, 2000);
+        expect(result).toMatchObject({status, sessionDeleted:task !== "interrupted"});
+        if (task === "error") expect(result.error).toBe("structured failure");
+        expect(requests).toHaveLength(task === "interrupted" ? 1 : 2);
+      },
+    );
+
     it("collects the result even when the caller delays polling", async () => {
       const started = await manager.start({ task:"task", workspace });
       await vi.waitFor(() => expect(requests).toHaveLength(2), {timeout:2000});

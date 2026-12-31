@@ -57,7 +57,34 @@ for (const mode of ["normal", "revoke", "unsupported", "question", "child-questi
   });
 }
 
-for (const reason of ["stop", "error", "cancelled"]) {
+test("never retry a deleted root after detach failed", async ({onTestFinished}) => {
+  const directory = await mkdtemp(join(tmpdir(), "local-delete-"));
+  onTestFinished(() => rm(directory, {recursive:true, force:true}));
+  const {ctx, sessionId, requestId, deleted} = fixture("detach-error");
+  const run = handler(ctx, () => {}, directory);
+  await run({sessionId,requestId,workspaceId:"w"});
+  expect(await run({sessionId,requestId})).toMatchObject({deleted:true});
+  const again = handler(ctx, () => {}, directory);
+  await again.restore();
+  for (const check of [run, again]) {
+    await check.sweep();
+    await check.sweep();
+    expect(await check({sessionId,requestId})).toEqual({error:"Not owned"});
+  }
+  expect(deleted).toEqual([sessionId]);
+});
+
+test("retain interrupted history after a crash", async () => {
+  const {ctx, sessionId, requestId, events, deleted} = fixture();
+  events.at(-1).data = {reason:{kind:"interrupted"}};
+  const run = handler(ctx, () => {});
+  await run({sessionId,requestId,workspaceId:"w"});
+  await run.sweep();
+  await run.sweep();
+  expect(deleted).toEqual([]);
+});
+
+for (const reason of ["completed", "error", "aborted"]) {
   test("sweep waits for a stable end after " + reason, async () => {
     const {ctx, sessionId, requestId, events, agent, deleted, held} = fixture();
     const run = handler(ctx, () => {});
@@ -68,8 +95,7 @@ for (const reason of ["stop", "error", "cancelled"]) {
     await run.sweep();
     expect(deleted).toEqual([]);
     agent.status = "idle";
-    if (reason === "error") events.push({type:"agent/error"});
-    events.push({type:"turn/end", data:{reason}});
+    events.push({type:"turn/end", data:{reason:{kind:reason}}});
     await run.sweep();
     expect(deleted).toEqual([]);
     await run.sweep();

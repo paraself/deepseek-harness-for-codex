@@ -72,6 +72,8 @@ function settled(events) {
   let pending = 0, ended = false;
   for (const {type, data} of events) {
     if (type === "turn/start" || type === "user/message" || type === "agent/inbox/spliced") ended = false;
+    // 崩溃恢复生成的结束标记不代表任务已完成。
+    if (type === "turn/end" && data?.reason?.kind === "interrupted") return false;
     if (type === "agent/inbox/spliced") pending += data.inserted.length - (data.removedCount ?? 0);
     if (type === "turn/end" || type === "agent/error") ended = true;
   }
@@ -207,6 +209,7 @@ export function handler(ctx, installModelSelection, directory, enabled = async (
             ctx.sessions.get(id))) break;
           await locks[i].delete();
           gone.push(ids[i]);
+          if (ids[i] === sessionId) retry = false;
         }
       } finally {
         await Promise.allSettled(locks.map(lock => lock.release()));

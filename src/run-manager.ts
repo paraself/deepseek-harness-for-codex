@@ -626,21 +626,24 @@ export class RunManager {
       run.lastEventSeq = events.reduce((highest, entry) => Math.max(highest, entry.event.seq), run.lastEventSeq);
       run.assistantText = assistantText(events);
       const agentError = [...events].reverse().find((entry) => entry.event.type === "agent/error");
-      const turnEnded = events.some((entry) => entry.event.type === "turn/end");
-      if (agentError !== undefined) {
+      // DSH 0.4 只在实时通道发 agent/error，持久化历史通过 turn/end 记录结果。
+      const turnEnded = [...events].reverse().find((entry) => entry.event.type === "turn/end");
+      const reason = (turnEnded?.event.data as { reason?: { kind?: string; error?: unknown } } | null)?.reason;
+      if (agentError !== undefined || (!summary.running && (reason?.kind === "error" || reason?.kind === "interrupted"))) {
         run.status = "failed";
-        run.error = recordText(agentError.event.data) ?? "DeepSeek Harness reported an agent error.";
+        run.error = reason?.kind === "interrupted" ? "DeepSeek Harness session interrupted."
+          : recordText(reason?.error ?? agentError?.event.data) ?? "DeepSeek Harness reported an agent error.";
         run.finishedAt = new Date();
-      } else if (run.cancelRequested && (summary === undefined || !summary.running)) {
+      } else if ((run.cancelRequested || reason?.kind === "aborted") && !summary.running) {
         run.status = "cancelled";
         run.finishedAt = new Date();
-      } else if (turnEnded && (summary === undefined || !summary.running)) {
+      } else if (turnEnded && !summary.running) {
         run.status = "succeeded";
         run.finishedAt = new Date();
       }
       if (run.status === "succeeded" || run.status === "cancelled" || run.status === "failed") {
         const choice = await this.connectionSetup.getChoice();
-        if (run.localDelete || choice?.autoArchiveSuccessfulRuns) {
+        if (reason?.kind !== "interrupted" && (run.localDelete || choice?.autoArchiveSuccessfulRuns)) {
           const active = await this.finishSession(service, run);
           if (active) {
             this.pendingArchives.set(run.sessionId, run);
